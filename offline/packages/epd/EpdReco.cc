@@ -9,6 +9,10 @@
 #include <calobase/TowerInfoContainerv1.h>
 #include <calobase/TowerInfoDefs.h>
 
+#include <cdbobjects/CDBTTree.h>
+
+#include <ffamodules/CDBInterface.h>
+
 #include <fun4all/Fun4AllReturnCodes.h>
 
 #include <phool/PHCompositeNode.h>
@@ -60,6 +64,7 @@ int EpdReco::InitRun(PHCompositeNode *topNode)
     return Fun4AllReturnCodes::ABORTRUN;
   }
   m_badConst.fill(false);
+  InitLeakCorrection();
 
   return FillGeometry(topNode);
 }
@@ -108,7 +113,70 @@ int EpdReco::process_event(PHCompositeNode *topNode)
     std::cout << PHWHERE << " calibration constant not finite or negative for channel(s)" << newBad
               << ": energy 0, isNoCalib for the rest of the run" << std::endl;
   }
+  if (m_leakActive)
+  {
+    CorrectLeak(calibtowers);
+  }
   return Fun4AllReturnCodes::EVENT_OK;
+}
+
+void EpdReco::InitLeakCorrection()
+{
+  m_leakActive = false;
+  if (!m_doLeakCorrection)
+  {
+    return;
+  }
+  double kring = m_kringOverride;
+  double kphi = m_kphiOverride;
+  if (m_leakOverride)
+  {
+    std::cout << "EpdReco::InitRun leak coefficients set in the macro (tests only)" << std::endl;
+  }
+  else
+  {
+    const std::string leakfile = CDBInterface::instance()->getUrl(m_leakCalibName);
+    if (leakfile.empty())
+    {
+      std::cout << "EpdReco::InitRun no " << m_leakCalibName << " payload for this run, leak correction off" << std::endl;
+      return;
+    }
+    CDBTTree leaktree(leakfile);
+    leaktree.LoadCalibrations();
+    kring = leaktree.GetSingleFloatValue("sepd_leak_kring");
+    kphi = leaktree.GetSingleFloatValue("sepd_leak_kphi");
+  }
+  if (!std::isfinite(kring) || !std::isfinite(kphi) || !m_leak.set_coefficients(kring, kphi))
+  {
+    std::cout << "EpdReco::InitRun invalid leak coefficients k_ring " << kring << " k_phi " << kphi
+              << ", leak correction off" << std::endl;
+    return;
+  }
+  m_leakActive = true;
+  std::cout << "EpdReco::InitRun leak correction on, k_ring " << kring << " k_phi " << kphi << std::endl;
+}
+
+void EpdReco::CorrectLeak(TowerInfoContainer *calibtowers) const
+{
+  std::array<double, SepdLeakCorrection::kChannels> energy{};  // 0 for towers that do not feed the correction
+  std::array<bool, SepdLeakCorrection::kChannels> use{};
+  for (int ch = 0; ch < SepdLeakCorrection::kChannels; ch++)
+  {
+    TowerInfo *tower = calibtowers->get_tower_at_channel(ch);
+    use[ch] = !tower->get_isHot() && !tower->get_isNoCalib() && std::isfinite(tower->get_energy());
+    if (use[ch])
+    {
+      energy[ch] = tower->get_energy();
+    }
+  }
+  m_leak.correct(energy);
+  for (int ch = 0; ch < SepdLeakCorrection::kChannels; ch++)
+  {
+    if (use[ch])
+    {
+      calibtowers->get_tower_at_channel(ch)->set_energy(energy[ch]);
+    }
+  }
 }
 
 int EpdReco::FillGeometry(PHCompositeNode *topNode)
